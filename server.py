@@ -2,12 +2,15 @@
 """ZUPI - fase 1. Servidor local com biblioteca padrão e SQLite."""
 import argparse
 import hashlib
+import getpass
 import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 import uuid
+import warnings
 import guided
 import auth
 import cash
@@ -31,6 +34,39 @@ SIZES = ['300 ml', '400 ml', '500 ml', '700 ml']
 EXTRAS = ['Nutella', 'Morango extra', 'Leite em pó extra', 'Cobertura extra']
 FINANCE_CATEGORIES = {'Recebimento':'entrada', 'Aporte':'entrada', 'Despesa':'saida', 'Compra de estoque':'saida', 'Pagamento a motoboy':'saida', 'Retirada pessoal':'saida'}
 LOCK = threading.RLock()
+# A hospedagem precisa ser explicitamente configurada; importações/testes permanecem locais.
+HOSTED = False
+PUBLIC_ORIGIN = ''
+PUBLIC_HOST = ''
+
+def validate_public_origin(value):
+    """Uma única origem HTTPS canônica, sem caminhos, curingas ou credenciais."""
+    if not isinstance(value, str) or not re.fullmatch(r'https://[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?', value):
+        raise ValueError('ZUPI_PUBLIC_ORIGIN deve ser uma origem HTTPS canônica, sem caminho.')
+    parsed = urlparse(value)
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError('Porta pública inválida.')
+    host = parsed.hostname
+    if not host or '..' in host or any(not label or label.startswith('-') or label.endswith('-') or len(label)>63 for label in host.split('.')) or (port is not None and not 1 <= port <= 65535):
+        raise ValueError('Host ou porta pública inválida.')
+    if port == 443:
+        raise ValueError('Omita a porta padrão 443 na origem pública.')
+    return value, parsed.netloc
+
+def initialize_admin(name, password):
+    """Operação privada de terminal; nunca cria sessão nem aceita bootstrap remoto."""
+    name = auth.username(name)
+    hashed = auth.password_hash(password)
+    with LOCK, connect() as c:
+        lock_bootstrap(c)
+        if c.execute('SELECT 1 FROM users LIMIT 1').fetchone():
+            raise ValueError('A configuração inicial já foi concluída.')
+        row = c.execute('INSERT INTO users(username,password_hash,role,active,created_at) VALUES(?,?,?,?,?) RETURNING id',(name,hashed,'Administrador',1,now())).fetchone()
+        audit(c,{'id':row['id'],'username':name,'role':'Administrador'},'ADMIN_INICIAL_CRIADO','usuario',row['id'])
+        c.commit()
+    return name
 
 def now():
     return datetime.now(BRT).isoformat(timespec='seconds')
@@ -352,11 +388,20 @@ class Handler(BaseHTTPRequestHandler):
         data=json.loads(self.rfile.read(size).decode('utf-8'))
         if not isinstance(data,dict):raise ValueError('O corpo da solicitação deve ser um objeto JSON.')
         return data
+    def hosted_request_allowed(self):
+        if not HOSTED: return True
+        # O proxy deve remover cabeçalhos fornecidos pelo cliente e bloquear acesso direto.
+        return (self.headers.get_all('Host', []) == [PUBLIC_HOST] and
+                self.headers.get_all('X-Forwarded-Proto', []) == ['https'])
     def allowed_origin(self):
-        origin=self.headers.get('Origin')
-        return not origin or origin in ('http://127.0.0.1:'+str(PORT),'http://localhost:'+str(PORT))
+        origins=self.headers.get_all('Origin', [])
+        if HOSTED: return origins == [PUBLIC_ORIGIN]
+        return not origins or (len(origins)==1 and origins[0] in ('http://127.0.0.1:'+str(PORT),'http://localhost:'+str(PORT)))
+    def session_cookie(self, token, max_age=28800):
+        return 'zupi_session='+token+'; HttpOnly; SameSite=Strict; Path=/; Max-Age='+str(max_age)+('; Secure' if HOSTED else '')
     def do_GET(self):
         self._response_started=False
+        if not self.hosted_request_allowed(): return self.send_json(403,{'error':'Host ou protocolo não autorizado.'})
         try:
             return self.handle_get()
         except (sqlite3.Error, PostgreSQLError):
@@ -422,6 +467,8 @@ class Handler(BaseHTTPRequestHandler):
         else: self.send_json(404,{'error':'Não encontrado.'})
     def do_POST(self):
         self._response_started=False
+        if not self.hosted_request_allowed(): return self.send_json(403,{'error':'Host ou protocolo não autorizado.'})
+        if HOSTED and urlparse(self.path).path=='/api/auth/bootstrap': return self.send_json(403,{'error':'Inicialização administrativa somente por terminal privado.'})
         if not self.allowed_origin(): return self.send_json(403,{'error':'Origem não autorizada.'})
         content_type=self.headers.get('Content-Type','').split(';',1)[0].strip().lower()
         if content_type!='application/json':return self.send_json(415,{'error':'A solicitação deve usar application/json.'})
@@ -437,7 +484,7 @@ class Handler(BaseHTTPRequestHandler):
                     name=auth.username(d.get('username')); hashed=auth.password_hash(d.get('password'));t=now()
                     row=c.execute('INSERT INTO users(username,password_hash,role,active,created_at) VALUES(?,?,?,?,?) RETURNING id',(name,hashed,'Administrador',1,t)).fetchone()
                     audit(c,{'id':row['id'],'username':name,'role':'Administrador'},'ADMIN_INICIAL_CRIADO','usuario',row['id']);c.commit()
-                    token=auth.new_session(row['id']);return self.send_json(201,{'user':{'id':row['id'],'username':name,'role':'Administrador'}},'zupi_session='+token+'; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800')
+                    token=auth.new_session(row['id']);return self.send_json(201,{'user':{'id':row['id'],'username':name,'role':'Administrador'}},self.session_cookie(token))
                 if path=='/api/auth/login':
                     peer=self.client_address[0];current=auth.time.time();failures=[t for t in auth.FAILED.get(peer,[]) if t>current-300];auth.FAILED[peer]=failures
                     if len(failures)>=10:
@@ -451,14 +498,14 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json(401,{'error':'Usuário ou senha inválidos.'})
                     logged={'id':row['id'],'username':row['username'],'role':row['role']}
                     audit(c,logged,'LOGIN','acesso');c.commit()
-                    auth.FAILED.pop(peer,None);token=auth.new_session(row['id']);return self.send_json(200,{'user':logged},'zupi_session='+token+'; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800')
+                    auth.FAILED.pop(peer,None);token=auth.new_session(row['id']);return self.send_json(200,{'user':logged},self.session_cookie(token))
                 if path!='/api/menu/orders':
                     roles={'/api/auth/logout':auth.ROLES,'/api/status':auth.ROLES,'/api/orders':('Administrador','Atendente'),'/api/demo-guided/start':('Administrador','Atendente'),'/api/demo-guided/step':('Administrador','Atendente')}.get(path,('Administrador',))
                     user=self.deny_unless(c,roles)
                     if not user:return
                 if path=='/api/auth/logout':
                     audit(c,user,'LOGOUT','acesso');c.commit()
-                    auth.sign_out(self.session_token());return self.send_json(200,{'ok':True},'zupi_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0')
+                    auth.sign_out(self.session_token());return self.send_json(200,{'ok':True},self.session_cookie('',0))
                 if path in ('/api/cash/open','/api/cash/movement','/api/cash/reverse','/api/cash/close'):
                     if isinstance(d.get('initiator_id'),bool) or d.get('initiator_id')!=user['id']:
                         audit(c,user,'ACESSO_NEGADO','caixa',None,{'acao':'reenvio_por_usuario_diferente'});c.commit()
@@ -638,16 +685,45 @@ class Handler(BaseHTTPRequestHandler):
         except (sqlite3.Error, PostgreSQLError): return self.database_failure(mutation=True)
 
 def main():
-    global DB, DEMO, PORT, DATABASE_URL
-    p=argparse.ArgumentParser(); p.add_argument('--demo',action='store_true'); p.add_argument('--port',type=int,default=8765); p.add_argument('--db',help=argparse.SUPPRESS); a=p.parse_args()
-    DEMO=a.demo; PORT=a.port
+    global DB, DEMO, PORT, DATABASE_URL, HOSTED, PUBLIC_ORIGIN, PUBLIC_HOST
+    p=argparse.ArgumentParser(); p.add_argument('--demo',action='store_true'); p.add_argument('--port',type=int); p.add_argument('--db',help=argparse.SUPPRESS); p.add_argument('--init-admin',action='store_true',help='Inicializa administrador por terminal privado'); a=p.parse_args()
+    mode=os.environ.get('ZUPI_HOSTED','0')
+    if mode not in ('0','1'): p.error('ZUPI_HOSTED deve ser 0 ou 1.')
+    HOSTED=mode=='1'; DEMO=a.demo
+    env_port=os.environ.get('PORT')
+    if env_port is not None and not HOSTED: p.error('PORT requer ZUPI_HOSTED=1 para evitar configuração ambígua.')
+    if HOSTED:
+        if DEMO: p.error('Modo hospedado não permite demonstração.')
+        try: PUBLIC_ORIGIN,PUBLIC_HOST=validate_public_origin(os.environ.get('ZUPI_PUBLIC_ORIGIN',''))
+        except ValueError as e: p.error(str(e))
+        if env_port is None or not re.fullmatch(r'[0-9]{1,5}',env_port): p.error('Modo hospedado requer PORT numérica.')
+        PORT=int(env_port)
+        if a.port is not None and a.port!=PORT: p.error('--port deve coincidir com PORT no modo hospedado.')
+    else: PORT=a.port if a.port is not None else 8765
+    if not 1<=PORT<=65535: p.error('Porta fora do intervalo permitido.')
     DATABASE_URL=os.environ.get('DATABASE_URL','').strip()
     if DEMO and DATABASE_URL: p.error('Demonstração requer banco isolado; desative DATABASE_URL ou use outro ambiente.')
     if DATABASE_URL and not DATABASE_URL.startswith(('postgresql://','postgres://')): p.error('DATABASE_URL deve apontar para PostgreSQL.')
+    if HOSTED and not DATABASE_URL: p.error('Modo hospedado requer PostgreSQL configurado.')
+    if a.init_admin and not sys.stdin.isatty(): p.error('Inicialização administrativa requer terminal privado interativo.')
     data=ROOT/'dados'; data.mkdir(exist_ok=True)
     DB=Path(a.db) if a.db else data/('zupi-demo.sqlite3' if DEMO else 'zupi.sqlite3')
-    setup(); server=ThreadingHTTPServer(('127.0.0.1',PORT),Handler)
-    print('ZUPI '+('DEMONSTRAÇÃO' if DEMO else 'REAL')+' em http://127.0.0.1:'+str(PORT),flush=True)
+    setup()
+    if a.init_admin:
+        try:
+            name=input('Usuário administrador: ')
+            with warnings.catch_warnings():
+                warnings.simplefilter('error',getpass.GetPassWarning)
+                password=getpass.getpass('Senha: ')
+                confirmation=getpass.getpass('Confirme a senha: ')
+            if password!=confirmation: raise ValueError('As senhas não coincidem.')
+            initialize_admin(name,password)
+            print('Administrador inicial criado. Faça login na aplicação.')
+        except (ValueError, EOFError, KeyboardInterrupt, getpass.GetPassWarning) as e:
+            p.exit(1, 'Inicialização não concluída: '+str(e)+'\n')
+        return
+    server=ThreadingHTTPServer(('0.0.0.0' if HOSTED else '127.0.0.1',PORT),Handler)
+    print('ZUPI '+('DEMONSTRAÇÃO' if DEMO else 'REAL')+(' hospedado' if HOSTED else ' em http://127.0.0.1:'+str(PORT)),flush=True)
     try: server.serve_forever()
     except KeyboardInterrupt: pass
     finally: server.server_close()
