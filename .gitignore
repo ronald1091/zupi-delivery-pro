@@ -1,0 +1,12 @@
+# Dados locais e segredos nunca devem ir ao repositório
+dados/
+*.sqlite
+*.sqlite3
+*.db
+.env
+.env.*
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/

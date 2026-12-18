@@ -1,0 +1,17 @@
+'use strict';
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const source = fs.readFileSync(__dirname + '/app.js', 'utf8');
+const line = source.split('\n').find(x => x.startsWith('function whatsappLink('));
+assert(line, 'Função de link manual ausente');
+const context = vm.createContext({});
+vm.runInContext(line, context);
+const link = context.whatsappLink;
+assert.strictEqual(link('(11) 99999-9999'), 'https://wa.me/5511999999999');
+assert.strictEqual(link('+55 (11) 99999-9999'), 'https://wa.me/5511999999999');
+assert.strictEqual(link('(00) 00000-0000'), null);
+assert.strictEqual(link('123'), null);
+assert.strictEqual(link('+1 212 555 1234'), null);
+assert.strictEqual(link(''), null);
+console.log('Testes de link WhatsApp manual: OK');
