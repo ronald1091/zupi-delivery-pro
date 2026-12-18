@@ -8,7 +8,7 @@ A aplicação permanece local por padrão. O modo hospedado requer explicitament
 
 Nesse modo, o cadastro inicial por HTTP é bloqueado, requisições verificam Host, origem e o protocolo encaminhado, e os cookies recebem o atributo Secure. O administrador inicial pode ser criado com `python server.py --init-admin` em um terminal privado interativo, com os mesmos parâmetros de ambiente e sem iniciar o servidor. Não inclua a senha em comandos, arquivos ou mensagens; o terminal pede nome e senha. O método precisa ser validado no provedor escolhido, inclusive quanto à disponibilidade de terminal privado.
 
-A checagem de HTTPS pressupõe que o proxy elimine cabeçalhos fornecidos pelo cliente e que o backend não possa ser acessado diretamente. Ela não valida essa configuração de infraestrutura. Sessões e limite de tentativas continuam em memória, não são compartilhados entre processos e são perdidos ao reiniciar; são insuficientes para uso em produção.
+A checagem de HTTPS pressupõe que o proxy elimine cabeçalhos fornecidos pelo cliente e que o backend não possa ser acessado diretamente. Ela não valida essa configuração de infraestrutura. Sessões com hash, expiração e revogação e limites de tentativas compartilhados passaram a ser persistidos no banco; testes locais usaram SQLite, inclusive com processos independentes. A implementação ainda não foi homologada no PostgreSQL. O limite global pode ser explorado para negar acesso e o controle usa janela fixa, com riscos de rajadas nas bordas e espera sob carga; são necessárias proteções adicionais e revisão antes da produção.
 
 ## Pendências obrigatórias
 

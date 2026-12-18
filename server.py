@@ -126,6 +126,10 @@ def setup():
     with connect() as c:
         schema = '''
         CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL, active INTEGER NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS auth_sessions (token_hash TEXT PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id), expires_at DOUBLE PRECISION NOT NULL);
+        CREATE INDEX IF NOT EXISTS auth_sessions_user ON auth_sessions(user_id);
+        CREATE INDEX IF NOT EXISTS auth_sessions_expiry ON auth_sessions(expires_at);
+        CREATE TABLE IF NOT EXISTS auth_login_limits (scope TEXT PRIMARY KEY, window_start DOUBLE PRECISION NOT NULL, attempts INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS integration_settings (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS menu_settings (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
@@ -371,7 +375,7 @@ class Handler(BaseHTTPRequestHandler):
             c=SimpleCookie();c.load(self.headers.get('Cookie',''));return c['zupi_session'].value if 'zupi_session' in c else ''
         except Exception: return ''
     def current_user(self,c):
-        uid=auth.session_user_id(self.session_token())
+        uid=auth.session_user_id(c,self.session_token())
         if not uid:return None
         row=c.execute('SELECT id,username,role,active FROM users WHERE id=?',(uid,)).fetchone()
         return dict(row) if row and row['active']==1 and row['role'] in auth.ROLES else None
@@ -478,34 +482,36 @@ class Handler(BaseHTTPRequestHandler):
                 if path in ('/api/cash/open','/api/cash/movement','/api/cash/reverse','/api/cash/close'):
                     if DATABASE_URL:return self.send_json(503,{'error':'Caixa disponível apenas na demonstração SQLite até a homologação do banco.'})
                     c.execute('BEGIN IMMEDIATE')
-                if path=='/api/auth/bootstrap':
+                # Serializa operações de autenticação e alteração de usuário também entre processos.
+                if path in ('/api/auth/bootstrap','/api/auth/login','/api/auth/logout','/api/users/update'):
                     lock_bootstrap(c)
+                if path=='/api/auth/bootstrap':
                     if c.execute('SELECT 1 FROM users LIMIT 1').fetchone():return self.send_json(403,{'error':'A configuração inicial já foi concluída.'})
                     name=auth.username(d.get('username')); hashed=auth.password_hash(d.get('password'));t=now()
                     row=c.execute('INSERT INTO users(username,password_hash,role,active,created_at) VALUES(?,?,?,?,?) RETURNING id',(name,hashed,'Administrador',1,t)).fetchone()
-                    audit(c,{'id':row['id'],'username':name,'role':'Administrador'},'ADMIN_INICIAL_CRIADO','usuario',row['id']);c.commit()
-                    token=auth.new_session(row['id']);return self.send_json(201,{'user':{'id':row['id'],'username':name,'role':'Administrador'}},self.session_cookie(token))
+                    audit(c,{'id':row['id'],'username':name,'role':'Administrador'},'ADMIN_INICIAL_CRIADO','usuario',row['id'])
+                    token=auth.new_session(c,row['id']);c.commit()
+                    return self.send_json(201,{'user':{'id':row['id'],'username':name,'role':'Administrador'}},self.session_cookie(token))
                 if path=='/api/auth/login':
-                    peer=self.client_address[0];current=auth.time.time();failures=[t for t in auth.FAILED.get(peer,[]) if t>current-300];auth.FAILED[peer]=failures
-                    if len(failures)>=10:
-                        audit(c,None,'LOGIN_BLOQUEADO','acesso');c.commit()
-                        return self.send_json(429,{'error':'Muitas tentativas. Aguarde alguns minutos.'})
                     try:name=auth.username(d.get('username'))
                     except ValueError:name=''
                     row=c.execute('SELECT * FROM users WHERE username=?',(name,)).fetchone()
+                    if not auth.allow_login(c,row['id'] if row else None):
+                        audit(c,None,'LOGIN_BLOQUEADO','acesso');c.commit()
+                        return self.send_json(429,{'error':'Muitas tentativas. Aguarde alguns minutos.'})
                     if not row or row['active']!=1 or not auth.check_password(d.get('password'),row['password_hash']):
-                        failures.append(current);audit(c,{'username':name},'LOGIN_NEGADO','acesso');c.commit()
+                        audit(c,{'username':name},'LOGIN_NEGADO','acesso');c.commit()
                         return self.send_json(401,{'error':'Usuário ou senha inválidos.'})
                     logged={'id':row['id'],'username':row['username'],'role':row['role']}
-                    audit(c,logged,'LOGIN','acesso');c.commit()
-                    auth.FAILED.pop(peer,None);token=auth.new_session(row['id']);return self.send_json(200,{'user':logged},self.session_cookie(token))
+                    audit(c,logged,'LOGIN','acesso');token=auth.new_session(c,row['id']);c.commit()
+                    return self.send_json(200,{'user':logged},self.session_cookie(token))
                 if path!='/api/menu/orders':
                     roles={'/api/auth/logout':auth.ROLES,'/api/status':auth.ROLES,'/api/orders':('Administrador','Atendente'),'/api/demo-guided/start':('Administrador','Atendente'),'/api/demo-guided/step':('Administrador','Atendente')}.get(path,('Administrador',))
                     user=self.deny_unless(c,roles)
                     if not user:return
                 if path=='/api/auth/logout':
-                    audit(c,user,'LOGOUT','acesso');c.commit()
-                    auth.sign_out(self.session_token());return self.send_json(200,{'ok':True},self.session_cookie('',0))
+                    audit(c,user,'LOGOUT','acesso');auth.sign_out(c,self.session_token());c.commit()
+                    return self.send_json(200,{'ok':True},self.session_cookie('',0))
                 if path in ('/api/cash/open','/api/cash/movement','/api/cash/reverse','/api/cash/close'):
                     if isinstance(d.get('initiator_id'),bool) or d.get('initiator_id')!=user['id']:
                         audit(c,user,'ACESSO_NEGADO','caixa',None,{'acao':'reenvio_por_usuario_diferente'});c.commit()
@@ -533,8 +539,8 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute('UPDATE users SET role=?,active=? WHERE id=?',(role,1 if active else 0,uid))
                     if row['role']!=role or bool(row['active'])!=active:
                         audit(c,user,'USUARIO_ALTERADO','usuario',uid,{'perfil_anterior':row['role'],'perfil_novo':role,'ativo_anterior':bool(row['active']),'ativo_novo':active})
+                    if row['role']!=role or bool(row['active'])!=active:auth.revoke_user_sessions(c,uid)
                     c.commit()
-                    if row['role']!=role or bool(row['active'])!=active:auth.revoke_user_sessions(uid)
                     return self.send_json(200,dict(c.execute('SELECT id,username,role,active,created_at FROM users WHERE id=?',(uid,)).fetchone()))
                 if path=='/api/demo-guided/start':
                     if not DEMO: return self.send_json(404,{'error':'Disponível apenas na demonstração.'})
