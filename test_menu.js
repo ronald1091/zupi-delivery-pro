@@ -1,8 +1,9 @@
 'use strict';
 const fs=require('fs'),vm=require('vm'),assert=require('assert');
 const html=fs.readFileSync(__dirname+'/menu.html','utf8'),script=fs.readFileSync(__dirname+'/menu.js','utf8');
-assert.match(html,/<a class="menu-back" href="\/"/);
-assert.match(html,/<a href="\/">Área da loja/);
+// O cardápio do cliente não pode ter links para o painel da loja.
+assert.doesNotMatch(html,/href="\/"/);
+assert.doesNotMatch(html,/painel|Área da loja/i);
 const catalog={demo:true,business:'ZUPI Teste',open:true,delivery:500,version:'v1',sizes:[{name:'300 ml',price:1200,limit:3}],complements:['Banana'],extras:[{name:'Nutella',price:300}],promotions:[{id:0,name:'Promoção teste',description:'Oferta fictícia',product:'300 ml',price:800,recipe_fixed:true,complements:['Banana'],extras:['Nutella']}]};
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const response=(status,body)=>({ok:status>=200&&status<300,status,json:async()=>body});
