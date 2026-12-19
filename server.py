@@ -90,7 +90,15 @@ class PgConnection:
             from psycopg.rows import dict_row
         except ImportError as e:
             raise RuntimeError('Para PostgreSQL, instale psycopg[binary].') from e
-        self.conn = psycopg.connect(url, row_factory=dict_row)
+        extra = {}
+        if 'sslrootcert=' not in url or 'sslrootcert=system' in url:
+            # O OpenSSL embutido no psycopg pode não achar os certificados do sistema; usa o pacote certifi.
+            try:
+                import certifi
+                extra['sslrootcert'] = certifi.where()
+            except ImportError:
+                pass
+        self.conn = psycopg.connect(url, row_factory=dict_row, **extra)
     def __enter__(self): return self
     def __exit__(self, typ, value, tb):
         try:
