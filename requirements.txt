@@ -1,2 +1,3 @@
 # Adaptador opcional para testes isolados com PostgreSQL; SQLite usa a biblioteca padrão.
 psycopg[binary]>=3.2,<4
+certifi>=2024.7.4

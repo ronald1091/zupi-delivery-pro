@@ -99,6 +99,8 @@ class PgConnection:
         finally: self.conn.close()
     def execute(self, sql, args=()): return self.conn.execute(sql.replace('?', '%s'), args)
     def executescript(self, sql):
+        # Remove comentários de linha antes de dividir: um ';' em comentário quebraria o comando.
+        sql='\n'.join(line for line in sql.splitlines() if not line.strip().startswith('--'))
         for stmt in sql.split(';'):
             if stmt.strip(): self.execute(stmt)
     def commit(self): self.conn.commit()
@@ -119,6 +121,13 @@ def lock_bootstrap(c):
     # Serializa a verificação e criação inicial entre processos que usam este banco.
     if DATABASE_URL:
         c.execute('SELECT pg_advisory_xact_lock(?)',(5904072361901,))
+    else:
+        c.execute('BEGIN IMMEDIATE')
+
+def lock_cash(c):
+    # Uma operação de caixa por vez, também entre processos e aparelhos; libera no fim da transação.
+    if DATABASE_URL:
+        c.execute('SELECT pg_advisory_xact_lock(?)',(5904072361902,))
     else:
         c.execute('BEGIN IMMEDIATE')
 
@@ -145,7 +154,7 @@ def setup():
         CREATE TABLE IF NOT EXISTS cash_reversals (id INTEGER PRIMARY KEY AUTOINCREMENT, shift_id INTEGER NOT NULL REFERENCES cash_shifts(id), original_id INTEGER NOT NULL UNIQUE REFERENCES cash_movements(id), request_id TEXT UNIQUE NOT NULL, request_hash TEXT NOT NULL, created_at TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id), reason TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS fiscal_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL UNIQUE REFERENCES orders(id), created_at TEXT NOT NULL, status TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id), at TEXT NOT NULL, previous TEXT, status TEXT NOT NULL);
-        -- Estrutura reservada para integração futura; não há importadores ou webhooks ativos.
+        -- Estrutura reservada para integração futura, sem importadores ou webhooks ativos.
         CREATE TABLE IF NOT EXISTS integration_order_refs (id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, merchant_ref TEXT NOT NULL, external_order_id TEXT NOT NULL, order_id INTEGER NOT NULL REFERENCES orders(id), created_at TEXT NOT NULL, UNIQUE(provider, merchant_ref, external_order_id));
         CREATE TABLE IF NOT EXISTS integration_event_refs (id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, merchant_ref TEXT NOT NULL, external_event_id TEXT NOT NULL, received_at TEXT NOT NULL, processed_at TEXT, UNIQUE(provider, merchant_ref, external_event_id));
         CREATE TABLE IF NOT EXISTS demo_guided_sessions (id TEXT PRIMARY KEY, state TEXT NOT NULL, created_at TEXT NOT NULL);
@@ -176,7 +185,7 @@ def public_menu(c):
     sizes=[{'name':x['name'],'price':x['price'],'limit':x['limit']} for x in catalog['products'] if x['enabled'] and x['price'] is not None]
     today=datetime.now(BRT).date().isoformat()
     promos=[{'id':i,'name':p['name'],'description':p['description'],'product':p['product'],'price':p['price'],'recipe_fixed':p.get('recipe_fixed',False),'complements':p.get('complements',[]),'extras':p.get('extras',[])} for i,p in enumerate(catalog['promotions']) if p['enabled'] and p['date']==today and p['product'] in [x['name'] for x in sizes]]
-    view={'demo':DEMO,'business':s['business'],'open':m['open'],'delivery':m['delivery'],'sizes':sizes,'complements':catalog['complements'],'extras':catalog['extras'],'promotions':promos,'custom_catalog':custom}
+    view={'demo':DEMO,'preview':HOSTED,'business':s['business'],'open':m['open'],'delivery':m['delivery'],'sizes':sizes,'complements':catalog['complements'],'extras':catalog['extras'],'promotions':promos,'custom_catalog':custom}
     view['version']=hashlib.sha256(json.dumps(view,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
     return view
 
@@ -413,7 +422,7 @@ class Handler(BaseHTTPRequestHandler):
     def handle_get(self):
         path=urlparse(self.path).path
         if path=='/api/auth/status':
-            with LOCK, connect() as c:self.send_json(200,{'setup_required':not bool(c.execute('SELECT 1 FROM users LIMIT 1').fetchone()),'user':self.current_user(c),'demo':DEMO})
+            with LOCK, connect() as c:self.send_json(200,{'setup_required':not bool(c.execute('SELECT 1 FROM users LIMIT 1').fetchone()),'user':self.current_user(c),'demo':DEMO,'preview':HOSTED})
         elif path=='/api/users':
             with LOCK, connect() as c:
                 if not self.deny_unless(c,('Administrador',)):return
@@ -429,7 +438,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif role=='Entregador':
                     orders=[{k:o[k] for k in ('id','status','created_at','updated_at','customer','phone','address','notes')} for o in orders if o['status'] in ('PRONTOS','COM MOTOBOY')]
                     settings={}
-                output={'demo':DEMO,'user':user,'settings':settings,'sizes':SIZES,'complements':COMPLEMENTS,'extras':EXTRAS,'statuses':STATUSES,'orders':orders}
+                output={'demo':DEMO,'preview':HOSTED,'user':user,'settings':settings,'sizes':SIZES,'complements':COMPLEMENTS,'extras':EXTRAS,'statuses':STATUSES,'orders':orders}
                 if role in ('Administrador','Atendente'):output['pricing_version']=pricing_version(c)
                 if role=='Administrador':
                     catalog,custom=catalog_settings(c)
@@ -442,12 +451,10 @@ class Handler(BaseHTTPRequestHandler):
         elif path=='/api/cash':
             with LOCK, connect() as c:
                 if not self.deny_unless(c,('Administrador',)):return
-                if DATABASE_URL:return self.send_json(503,{'error':'Caixa disponível apenas na demonstração SQLite até a homologação do banco.'})
                 self.send_json(200,cash.state(c))
         elif path=='/api/cash/shift':
             with LOCK, connect() as c:
                 if not self.deny_unless(c,('Administrador',)):return
-                if DATABASE_URL:return self.send_json(503,{'error':'Caixa SQLite ainda não homologado em PostgreSQL.'})
                 value=parse_qs(urlparse(self.path).query).get('id',[''])[0]
                 if not re.fullmatch(r'[1-9][0-9]{0,15}',value):return self.send_json(400,{'error':'Caixa inválido.'})
                 shift=c.execute('SELECT s.*,u.username AS opened_by_name FROM cash_shifts s JOIN users u ON u.id=s.opened_by WHERE s.id=?',(int(value),)).fetchone()
@@ -480,8 +487,7 @@ class Handler(BaseHTTPRequestHandler):
             d=self.body(); path=urlparse(self.path).path
             with LOCK, connect() as c:
                 if path in ('/api/cash/open','/api/cash/movement','/api/cash/reverse','/api/cash/close'):
-                    if DATABASE_URL:return self.send_json(503,{'error':'Caixa disponível apenas na demonstração SQLite até a homologação do banco.'})
-                    c.execute('BEGIN IMMEDIATE')
+                    lock_cash(c)
                 # Serializa operações de autenticação e alteração de usuário também entre processos.
                 if path in ('/api/auth/bootstrap','/api/auth/login','/api/auth/logout','/api/users/update'):
                     lock_bootstrap(c)

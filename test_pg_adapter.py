@@ -17,6 +17,14 @@ class PostgresAdapterTests(unittest.TestCase):
         db.rollback.assert_not_called()
         db.close.assert_called_once_with()
 
+    def test_executescript_ignores_comments_with_semicolons(self):
+        db=MagicMock()
+        with patch('psycopg.connect',return_value=db):
+            with server.PgConnection('postgresql://example.invalid/test') as conn:
+                conn.executescript('CREATE TABLE a (id INT);\n  -- comentário; não é comando?\nCREATE TABLE b (id INT);')
+        sent=[call.args[0].strip() for call in db.execute.call_args_list]
+        self.assertEqual(sent,['CREATE TABLE a (id INT)','CREATE TABLE b (id INT)'])
+
     def test_exception_rolls_back_and_closes(self):
         db=MagicMock()
         with patch('psycopg.connect',return_value=db):

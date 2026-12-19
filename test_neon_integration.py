@@ -101,6 +101,12 @@ def check_pg_environment():
         raise SafetyError('Remova variáveis PG* do ambiente antes do teste.')
 
 
+def verified_tls_params(params):
+    """Exige verificação do certificado e do host usando uma lista de CAs confiáveis."""
+    import certifi
+    return {**params, 'sslmode': 'verify-full', 'sslrootcert': certifi.where()}
+
+
 def run_integration():
     import psycopg
     from psycopg import sql
@@ -109,9 +115,8 @@ def run_integration():
 
     check_pg_environment()
     params = validate_url(os.environ.get('ZUPI_TEST_DATABASE_URL', ''))
-    # Mesmo se a URL padrão disser require, exigir verificação da identidade TLS.
-    params['sslmode'] = 'verify-full'
-    params['sslrootcert'] = 'system'
+    # Mesmo se a URL disser require, verificar o certificado e o hostname.
+    params = verified_tls_params(params)
     schema = 'zupi_it_' + uuid.uuid4().hex
     print('Destino validado. Criando esquema fictício isolado...', flush=True)
     # Cria somente um novo esquema aleatório, sem reaproveitar nem excluir esquemas.
@@ -240,6 +245,14 @@ def run_integration():
 
 
 class ValidationTests(unittest.TestCase):
+    def test_tls_verifies_host_with_ca_bundle(self):
+        with patch('certifi.where', return_value='trusted-ca-bundle'):
+            original = {'host': 'test', 'sslmode': 'require'}
+            secure = verified_tls_params(original)
+            self.assertEqual(secure['sslmode'], 'verify-full')
+            self.assertEqual(secure['sslrootcert'], 'trusted-ca-bundle')
+            self.assertEqual(original['sslmode'], 'require')
+
     def test_allowed_hosts_and_tls(self):
         for host in HOSTS:
             for mode in ('require', 'verify-ca', 'verify-full'):
