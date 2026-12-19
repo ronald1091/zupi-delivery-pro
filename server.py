@@ -14,6 +14,7 @@ import warnings
 import guided
 import auth
 import cash
+import whatsapp_connector
 from http.cookies import SimpleCookie
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -38,6 +39,7 @@ LOCK = threading.RLock()
 HOSTED = False
 PUBLIC_ORIGIN = ''
 PUBLIC_HOST = ''
+WA = whatsapp_connector.config({})
 
 def validate_public_origin(value):
     """Uma única origem HTTPS canônica, sem caminhos, curingas ou credenciais."""
@@ -168,6 +170,8 @@ def setup():
         CREATE TABLE IF NOT EXISTS demo_guided_sessions (id TEXT PRIMARY KEY, state TEXT NOT NULL, created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS demo_guided_events (session_id TEXT NOT NULL REFERENCES demo_guided_sessions(id), event_id TEXT NOT NULL, answer_hash TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(session_id,event_id));
         '''
+        schema += whatsapp_connector.SCHEMA
+        schema += 'CREATE TABLE IF NOT EXISTS auth_must_change (user_id BIGINT PRIMARY KEY REFERENCES users(id));'
         if DATABASE_URL: schema = schema.replace('INTEGER PRIMARY KEY AUTOINCREMENT', 'BIGSERIAL PRIMARY KEY')
         c.executescript(schema)
         if not c.execute('SELECT 1 FROM settings').fetchone():
@@ -363,6 +367,27 @@ def validate_order(d, settings, allowed_sizes=None, allowed_complements=None, al
     result.update({'items':out,'subtotal':subtotal,'delivery':delivery,'discount':discount,'total':subtotal+delivery-discount})
     return result
 
+def whatsapp_menu(c):
+    """Contexto do cardápio por link para o atendimento guiado do WhatsApp."""
+    s=get_settings(c);m=get_menu_settings(c);view=public_menu(c)
+    names=[x['name'] for x in view['sizes']];extras=[x['name'] for x in view['extras']]
+    prices={'prices':{x['name']:x['price'] for x in view['sizes']},'free_limits':{x['name']:x['limit'] for x in view['sizes']},'extra_prices':{x['name']:x['price'] for x in view['extras']}}
+    def validate(raw,settings):
+        return validate_order(raw,settings,names,view['complements'],extras,[],view['custom_catalog'])
+    return {'business':s['business'],'open':m['open'],'delivery':m['delivery'],'sizes':names,'complements':view['complements'],'extras':extras,'prices':prices,'validate':validate}
+
+def must_change_password(c, user_id):
+    return bool(user_id and c.execute('SELECT 1 FROM auth_must_change WHERE user_id=?',(user_id,)).fetchone())
+
+def record_whatsapp_order(c, raw, key):
+    menu=whatsapp_menu(c);obj=menu['validate'](raw,menu['prices']);obj['source']='WhatsApp'
+    req='whatsapp:'+key;digest=hashlib.sha256(json.dumps(raw,sort_keys=True,ensure_ascii=False).encode()).hexdigest();t=now()
+    row=c.execute('INSERT INTO orders(request_id,request_hash,created_at,updated_at,status,data) VALUES(?,?,?,?,?,?) ON CONFLICT(request_id) DO NOTHING RETURNING id',(req,digest,t,t,STATUSES[0],json.dumps(obj,ensure_ascii=False))).fetchone()
+    if not row:
+        return c.execute('SELECT id FROM orders WHERE request_id=?',(req,)).fetchone()['id']
+    oid=row['id'];c.execute('INSERT INTO history(order_id,at,previous,status) VALUES(?,?,?,?)',(oid,t,None,STATUSES[0]));audit(c,None,'PEDIDO_WHATSAPP_CRIADO','pedido',oid)
+    return oid
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def send_response(self, code, message=None):
@@ -399,6 +424,8 @@ class Handler(BaseHTTPRequestHandler):
     def deny_unless(self,c,roles):
         user=self.current_user(c)
         if not user:self.send_json(401,{'error':'Faça login para continuar.'});return None
+        if must_change_password(c,user['id']) and urlparse(self.path).path not in ('/api/auth/change-password','/api/auth/logout'):
+            self.send_json(403,{'code':'PASSWORD_CHANGE_REQUIRED','error':'Troque a senha temporária para continuar.'});return None
         if user['role'] not in roles:
             audit(c,user,'ACESSO_NEGADO','rota',None,{'rota':urlparse(self.path).path});c.commit()
             self.send_json(403,{'error':'Seu perfil não tem acesso a esta função.'});return None
@@ -427,10 +454,33 @@ class Handler(BaseHTTPRequestHandler):
             return self.handle_get()
         except (sqlite3.Error, PostgreSQLError):
             return self.database_failure()
+    def handle_whatsapp(self):
+        if not WA['enabled']:return self.send_json(404,{'error':'Não encontrado.'})
+        try:
+            size=int(self.headers.get('Content-Length','0'))
+            if not 0<size<=whatsapp_connector.whatsapp_adapter.MAX_WEBHOOK_BYTES:raise ValueError('Tamanho inválido.')
+            raw=self.rfile.read(size)
+            events=whatsapp_connector.whatsapp_adapter.parse_signed_webhook(raw,self.headers.get('X-Hub-Signature-256',''),WA['app_secret'])
+        except ValueError:
+            return self.send_json(401,{'error':'Notificação não autenticada.'})
+        try:
+            with LOCK, connect() as c:
+                whatsapp_connector.handle_events(c,events,WA,whatsapp_menu(c),record_whatsapp_order,now())
+        except (sqlite3.Error, PostgreSQLError):
+            return self.database_failure(mutation=True)
+        # Envia as respostas antes de confirmar à Meta; um reenvio da notificação é ignorado pela deduplicação.
+        try: whatsapp_connector.flush_outbox(connect,WA,now(),LOCK)
+        except (sqlite3.Error, PostgreSQLError): pass
+        self.send_json(200,{'ok':True})
     def handle_get(self):
         path=urlparse(self.path).path
+        if path=='/api/whatsapp/webhook':
+            challenge=whatsapp_connector.verify_subscription(parse_qs(urlparse(self.path).query),WA)
+            if challenge is None:return self.send_json(403,{'error':'Verificação recusada.'})
+            b=challenge.encode();self.send_response(200);self.send_header('Content-Type','text/plain; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.end_headers();self.wfile.write(b);return
         if path=='/api/auth/status':
-            with LOCK, connect() as c:self.send_json(200,{'setup_required':not bool(c.execute('SELECT 1 FROM users LIMIT 1').fetchone()),'user':self.current_user(c),'demo':DEMO,'preview':HOSTED})
+            with LOCK, connect() as c:
+                u=self.current_user(c);self.send_json(200,{'setup_required':not bool(c.execute('SELECT 1 FROM users LIMIT 1').fetchone()),'user':u,'must_change':must_change_password(c,u and u['id']),'demo':DEMO,'preview':HOSTED})
         elif path=='/api/users':
             with LOCK, connect() as c:
                 if not self.deny_unless(c,('Administrador',)):return
@@ -450,7 +500,7 @@ class Handler(BaseHTTPRequestHandler):
                 if role in ('Administrador','Atendente'):output['pricing_version']=pricing_version(c)
                 if role=='Administrador':
                     catalog,custom=catalog_settings(c)
-                    output.update({'menu_settings':get_menu_settings(c),'menu_catalog':catalog,'catalog_custom':custom,'integration_settings':get_integration_settings(c)})
+                    output.update({'menu_settings':get_menu_settings(c),'menu_catalog':catalog,'catalog_custom':custom,'integration_settings':get_integration_settings(c),'whatsapp_status':whatsapp_connector.status(WA,PUBLIC_ORIGIN)})
                 self.send_json(200,output)
         elif path=='/api/finance':
             with LOCK, connect() as c:
@@ -488,6 +538,7 @@ class Handler(BaseHTTPRequestHandler):
         self._response_started=False
         if not self.hosted_request_allowed(): return self.send_json(403,{'error':'Host ou protocolo não autorizado.'})
         if HOSTED and urlparse(self.path).path=='/api/auth/bootstrap': return self.send_json(403,{'error':'Inicialização administrativa somente por terminal privado.'})
+        if urlparse(self.path).path=='/api/whatsapp/webhook': return self.handle_whatsapp()
         if not self.allowed_origin(): return self.send_json(403,{'error':'Origem não autorizada.'})
         content_type=self.headers.get('Content-Type','').split(';',1)[0].strip().lower()
         if content_type!='application/json':return self.send_json(415,{'error':'A solicitação deve usar application/json.'})
@@ -497,7 +548,7 @@ class Handler(BaseHTTPRequestHandler):
                 if path in ('/api/cash/open','/api/cash/movement','/api/cash/reverse','/api/cash/close'):
                     lock_cash(c)
                 # Serializa operações de autenticação e alteração de usuário também entre processos.
-                if path in ('/api/auth/bootstrap','/api/auth/login','/api/auth/logout','/api/users/update'):
+                if path in ('/api/auth/bootstrap','/api/auth/login','/api/auth/logout','/api/users/update','/api/auth/change-password'):
                     lock_bootstrap(c)
                 if path=='/api/auth/bootstrap':
                     if c.execute('SELECT 1 FROM users LIMIT 1').fetchone():return self.send_json(403,{'error':'A configuração inicial já foi concluída.'})
@@ -518,14 +569,29 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json(401,{'error':'Usuário ou senha inválidos.'})
                     logged={'id':row['id'],'username':row['username'],'role':row['role']}
                     audit(c,logged,'LOGIN','acesso');token=auth.new_session(c,row['id']);c.commit()
-                    return self.send_json(200,{'user':logged},self.session_cookie(token))
+                    return self.send_json(200,{'user':logged,'must_change':must_change_password(c,row['id'])},self.session_cookie(token))
                 if path!='/api/menu/orders':
-                    roles={'/api/auth/logout':auth.ROLES,'/api/status':auth.ROLES,'/api/orders':('Administrador','Atendente'),'/api/demo-guided/start':('Administrador','Atendente'),'/api/demo-guided/step':('Administrador','Atendente')}.get(path,('Administrador',))
+                    roles={'/api/auth/logout':auth.ROLES,'/api/auth/change-password':auth.ROLES,'/api/status':auth.ROLES,'/api/orders':('Administrador','Atendente'),'/api/demo-guided/start':('Administrador','Atendente'),'/api/demo-guided/step':('Administrador','Atendente')}.get(path,('Administrador',))
                     user=self.deny_unless(c,roles)
                     if not user:return
                 if path=='/api/auth/logout':
                     audit(c,user,'LOGOUT','acesso');auth.sign_out(c,self.session_token());c.commit()
                     return self.send_json(200,{'ok':True},self.session_cookie('',0))
+                if path=='/api/auth/change-password':
+                    current=d.get('current_password');new=d.get('new_password')
+                    if not isinstance(new,str) or not 12<=len(new)<=128: raise ValueError('A nova senha precisa ter de 12 a 128 caracteres.')
+                    if not auth.allow_login(c,user['id']):
+                        c.commit();return self.send_json(429,{'error':'Muitas tentativas. Aguarde alguns minutos.'})
+                    row=c.execute('SELECT password_hash FROM users WHERE id=?',(user['id'],)).fetchone()
+                    if not auth.check_password(current,row['password_hash']):
+                        audit(c,user,'SENHA_NEGADA','acesso');c.commit()
+                        return self.send_json(403,{'error':'A senha atual não confere.'})
+                    if auth.check_password(new,row['password_hash']): raise ValueError('A nova senha deve ser diferente da atual.')
+                    c.execute('UPDATE users SET password_hash=? WHERE id=?',(auth.password_hash(new),user['id']))
+                    c.execute('DELETE FROM auth_must_change WHERE user_id=?',(user['id'],))
+                    auth.revoke_user_sessions(c,user['id']);token=auth.new_session(c,user['id'])
+                    audit(c,user,'SENHA_ALTERADA','acesso');c.commit()
+                    return self.send_json(200,{'ok':True,'user':user},self.session_cookie(token))
                 if path in ('/api/cash/open','/api/cash/movement','/api/cash/reverse','/api/cash/close'):
                     if isinstance(d.get('initiator_id'),bool) or d.get('initiator_id')!=user['id']:
                         audit(c,user,'ACESSO_NEGADO','caixa',None,{'acao':'reenvio_por_usuario_diferente'});c.commit()
@@ -705,7 +771,7 @@ class Handler(BaseHTTPRequestHandler):
         except (sqlite3.Error, PostgreSQLError): return self.database_failure(mutation=True)
 
 def main():
-    global DB, DEMO, PORT, DATABASE_URL, HOSTED, PUBLIC_ORIGIN, PUBLIC_HOST
+    global DB, DEMO, PORT, DATABASE_URL, HOSTED, PUBLIC_ORIGIN, PUBLIC_HOST, WA
     p=argparse.ArgumentParser(); p.add_argument('--demo',action='store_true'); p.add_argument('--port',type=int); p.add_argument('--db',help=argparse.SUPPRESS); p.add_argument('--init-admin',action='store_true',help='Inicializa administrador por terminal privado'); a=p.parse_args()
     mode=os.environ.get('ZUPI_HOSTED','0')
     if mode not in ('0','1'): p.error('ZUPI_HOSTED deve ser 0 ou 1.')
@@ -728,6 +794,7 @@ def main():
     if a.init_admin and not sys.stdin.isatty(): p.error('Inicialização administrativa requer terminal privado interativo.')
     data=ROOT/'dados'; data.mkdir(exist_ok=True)
     DB=Path(a.db) if a.db else data/('zupi-demo.sqlite3' if DEMO else 'zupi.sqlite3')
+    WA=whatsapp_connector.config() if HOSTED else whatsapp_connector.config({})
     setup()
     if a.init_admin:
         try:
